@@ -40,8 +40,18 @@ class SharedState:
         self.hit_scan_queue = LatestValueQueue()
         self.lookup_queue = LatestValueQueue()
 
-        # screen lock - used by screen manager and popup
+        # screen lock - serialises screenshot capture
         self.screen_lock = threading.RLock()
+
+        # The popup must not be included in screenshots that are sent to OCR.
+        # In the steady state ScreenManager masks the popup rectangle out of
+        # the capture using the previous popup-free frame (the rectangle is
+        # published by the GUI thread), so the popup no longer has to hide on
+        # every mouse move. The hide handshake below is only used as a fallback
+        # when there is no previous frame to mask with.
+        self.capture_requested = threading.Event()
+        self.popup_hidden_for_capture = threading.Event()
+        self.popup_rect = None  # (x, y, width, height) in global coords
 
 
 def run_gui():
