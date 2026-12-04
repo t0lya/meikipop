@@ -25,7 +25,11 @@ class ScreenManager(threading.Thread):
         self.shared_state = shared_state
         self.monitor = None
         self.last_ocr_put_time = 0.0
-        self.last_screenshot = None
+        # Last screenshot with the popup masked out, plus the monitor geometry
+        # it was captured from. Used to paint over the popup in new captures so
+        # the popup can stay visible (hiding it made it flicker).
+        self.last_image = None
+        self.last_capture_geom = None
         self.last_mouse_pos = None
         self.input_loop = input_loop
         if config.scan_region == "region":
@@ -66,37 +70,54 @@ class ScreenManager(threading.Thread):
                     continue
                 self.last_mouse_pos = self.input_loop.get_mouse_pos()
 
-                # Ask the popup to hide so it is not baked into the screenshot
-                # (OCR would otherwise see the popup and lose the text behind
-                # it). This replaces the old behaviour of the popup holding
-                # screen_lock for as long as it was visible, which starved the
-                # capture loop and left OCR stuck on stale screen contents.
-                self.shared_state.popup_hidden_for_capture.clear()
-                self.shared_state.capture_requested.set()
-                try:
-                    hide_start = time.perf_counter()
-                    hidden = self.shared_state.popup_hidden_for_capture.wait(timeout=0.3)
-                    logger.debug("capture: popup hidden=%s after %.0fms", hidden,
-                                 (time.perf_counter() - hide_start) * 1000)
-                    logger.debug("screenmanager acquiring lock...")
+                # The popup must not be baked into the screenshot, otherwise OCR
+                # sees the popup and loses the text behind it. Hiding the popup
+                # on every mouse move made it flicker, so instead mask its
+                # rectangle with pixels from the last popup-free frame. Only
+                # fall back to hiding it when there is no frame to mask with.
+                popup_rect = self.shared_state.popup_rect
+                can_mask = self._can_mask_popup(popup_rect)
+                start_time = time.perf_counter()
+                if can_mask:
+                    logger.debug("capture: masking popup rect %s", popup_rect)
                     with self.shared_state.screen_lock:
-                        logger.debug("...successfully acquired lock by screenmanager")
-                        start_time = time.perf_counter()
                         screenshot = self.take_screenshot()
-                    logger.debug("...successfully released lock by screenmanager")
-                finally:
-                    self.shared_state.capture_requested.clear()
+                else:
+                    self.shared_state.popup_hidden_for_capture.clear()
+                    self.shared_state.capture_requested.set()
+                    try:
+                        hide_start = time.perf_counter()
+                        hidden = self.shared_state.popup_hidden_for_capture.wait(timeout=0.3)
+                        logger.debug("capture: popup hidden=%s after %.0fms", hidden,
+                                     (time.perf_counter() - hide_start) * 1000)
+                        logger.debug("screenmanager acquiring lock...")
+                        with self.shared_state.screen_lock:
+                            logger.debug("...successfully acquired lock by screenmanager")
+                            start_time = time.perf_counter()
+                            screenshot = self.take_screenshot()
+                        logger.debug("...successfully released lock by screenmanager")
+                    finally:
+                        self.shared_state.capture_requested.clear()
                 processing_duration = time.perf_counter() - start_time
                 logger.debug(f"Screenshot {screenshot.size} complete in {processing_duration:.2f}s")
 
-                if self.last_screenshot and self.last_screenshot.raw == screenshot.raw:
+                img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
+                capture_geom = self.get_scan_geometry()
+                if can_mask:
+                    img = self._mask_popup(img, popup_rect, capture_geom)
+
+                if (self.last_image is not None
+                        and self.last_image.size == img.size
+                        and self.last_image.tobytes() == img.tobytes()):
                     logger.debug(f"Screen content didnt change... skipping ocr")
+                    self.last_image = img
+                    self.last_capture_geom = capture_geom
                     self._sleep_and_handle_loop_exit(0.1)
                     continue
 
-                self.last_screenshot = screenshot
+                self.last_image = img.copy()
+                self.last_capture_geom = capture_geom
                 self.last_mouse_pos = self.input_loop.get_mouse_pos()
-                img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
                 self.shared_state.ocr_queue.put(img)
                 self.last_ocr_put_time = time.perf_counter()
             except:
@@ -108,6 +129,35 @@ class ScreenManager(threading.Thread):
         with mss.mss() as sct:
             sct_img = sct.grab(self.monitor)
             return sct_img
+
+    def _can_mask_popup(self, popup_rect):
+        """True when the popup can be painted over with a previous frame."""
+        if not popup_rect or self.last_image is None or self.last_capture_geom is None:
+            return False
+        left, top, width, height = self.last_capture_geom
+        # The captured monitor can change when the cursor moves to another
+        # display; only mask when the previous frame matches that monitor.
+        return (self.last_image.size == (width, height)
+                and (left, top, width, height) == tuple(self.get_scan_geometry()))
+
+    def _mask_popup(self, img, popup_rect, capture_geom):
+        """Paint the previous popup-free frame over the popup rectangle."""
+        if not popup_rect or self.last_image is None:
+            return img
+        left, top, width, height = capture_geom
+        if (img.size != (width, height) or self.last_image.size != img.size
+                or capture_geom != self.last_capture_geom):
+            return img
+        x, y, popup_width, popup_height = popup_rect
+        pad = 4
+        x0 = max(0, x - left - pad)
+        y0 = max(0, y - top - pad)
+        x1 = min(width, x - left + popup_width + pad)
+        y1 = min(height, y - top + popup_height + pad)
+        if x1 <= x0 or y1 <= y0:
+            return img
+        img.paste(self.last_image.crop((x0, y0, x1, y1)), (x0, y0))
+        return img
 
     def set_scan_region(self):
         scan_rect = RegionSelector.get_region()
@@ -135,7 +185,8 @@ class ScreenManager(threading.Thread):
         return self.monitor["left"], self.monitor["top"], self.monitor["width"], self.monitor["height"]
 
     def force_screenshot_trigger(self):
-        self.last_screenshot = None
+        self.last_image = None
+        self.last_capture_geom = None
         self.last_mouse_pos = None
 
     def _sleep_and_handle_loop_exit(self, interval):

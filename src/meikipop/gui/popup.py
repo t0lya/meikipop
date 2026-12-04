@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QFrame, QApplication
 from meikipop.config.config import config, IS_MACOS
 from meikipop.dictionary.lookup import DictionaryEntry, KanjiEntry
 from meikipop.gui.magpie_manager import magpie_manager
+from meikipop.utils import hyprland
 
 # macOS-specific imports for focus management
 if IS_MACOS:
@@ -155,6 +156,86 @@ class Popup(QWidget):
         self._hiding_for_capture = False
         self.shared_state.popup_hidden_for_capture.set()
 
+    def _publish_rect(self):
+        """Expose the popup rectangle so the capture thread can mask it out.
+
+        The popup normally stays visible while screenshots are taken; the
+        capture thread paints this rectangle over with the previous frame that
+        did not contain the popup. Screenshots use Hyprland coordinates, so the
+        Qt rectangle has to be translated back to them.
+        """
+        if self.is_visible:
+            g = self.geometry()
+            rect = self._qt_rect_to_hypr(g)
+            self.shared_state.popup_rect = rect
+        else:
+            self.shared_state.popup_rect = None
+
+    @staticmethod
+    def _match_qt_screen(hypr_monitor):
+        """Find the QScreen that corresponds to a Hyprland monitor by name."""
+        name = hypr_monitor.get('name')
+        if not name:
+            return None
+        for screen in QApplication.screens():
+            if screen.name() == name:
+                return screen
+        return None
+
+    def _hypr_to_qt(self, x, y):
+        """Translate Hyprland global coordinates to Qt/XWayland coordinates.
+
+        The compositor and XWayland do not necessarily enumerate monitors in
+        the same order (on this setup DP-3 is the left monitor in Hyprland but
+        the right one in X11), so compositor cursor coordinates must be mapped
+        onto the matching QScreen before being used for placement.
+        """
+        monitors = hyprland.get_monitors()
+        if not monitors:
+            return x, y
+        target = None
+        for monitor in monitors:
+            mx, my = int(monitor['x']), int(monitor['y'])
+            mw, mh = int(monitor['width']), int(monitor['height'])
+            if mx <= x < mx + mw and my <= y < my + mh:
+                target = monitor
+                break
+        if target is None:
+            return x, y
+        screen = self._match_qt_screen(target)
+        if screen is None:
+            logger.debug("No Qt screen matches Hyprland monitor %r; using raw coordinates",
+                         target.get('name'))
+            return x, y
+        geo = screen.geometry()
+        mw, mh = int(target['width']), int(target['height'])
+        if mw <= 0 or mh <= 0 or geo.width() <= 0 or geo.height() <= 0:
+            return x, y
+        return (geo.x() + (x - int(target['x'])) * geo.width() / mw,
+                geo.y() + (y - int(target['y'])) * geo.height() / mh)
+
+    def _qt_rect_to_hypr(self, rect):
+        """Translate a Qt rectangle to Hyprland coordinates for masking."""
+        screen = QApplication.screenAt(rect.topLeft())
+        if screen is None:
+            return None
+        monitors = hyprland.get_monitors()
+        if not monitors:
+            return None
+        target = next((m for m in monitors if m.get('name') == screen.name()), None)
+        if target is None:
+            return None
+        geo = screen.geometry()
+        mw, mh = int(target['width']), int(target['height'])
+        if mw <= 0 or mh <= 0 or geo.width() <= 0 or geo.height() <= 0:
+            return None
+        scale_x = mw / geo.width()
+        scale_y = mh / geo.height()
+        return (int(target['x'] + (rect.x() - geo.x()) * scale_x),
+                int(target['y'] + (rect.y() - geo.y()) * scale_y),
+                int(rect.width() * scale_x),
+                int(rect.height() * scale_y))
+
     def set_latest_data(self, data):
         with self._data_lock:
             self._latest_data = data
@@ -204,6 +285,7 @@ class Popup(QWidget):
             qt_pos = QCursor.pos()
             mouse_pos = (qt_pos.x(), qt_pos.y())
         self.move_to(mouse_pos[0], mouse_pos[1])
+        self._publish_rect()
 
     def _render_kanji_entry(self, entry: KanjiEntry):
         # Colors and sizes from config
@@ -351,7 +433,11 @@ class Popup(QWidget):
         return full_html, final_size
 
     def move_to(self, x, y):
-        cursor_point = QPoint(x, y)
+        # The input loop reports Hyprland (compositor) coordinates; Qt lives in
+        # the XWayland coordinate space, which can enumerate monitors in a
+        # different order. Translate before touching QScreen/screenAt.
+        x, y = self._hypr_to_qt(x, y)
+        cursor_point = QPoint(int(x), int(y))
         screen = QApplication.screenAt(cursor_point) or QApplication.primaryScreen()
         screen_geo = screen.geometry()
         popup_size = self.size()
@@ -434,9 +520,11 @@ class Popup(QWidget):
     def hide_popup(self):
         # logger.debug(f"hide_popup triggered while visibility:{self.is_visible}")
         if not self.is_visible:
+            self.shared_state.popup_rect = None
             return
         self.hide()
         self.is_visible = False
+        self.shared_state.popup_rect = None
         self._restore_focus_on_mac()
 
     def show_popup(self):

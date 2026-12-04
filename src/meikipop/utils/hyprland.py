@@ -10,8 +10,12 @@ import json
 import logging
 import os
 import socket
+import time
 
 logger = logging.getLogger(__name__)
+
+_monitors_cache = None
+_monitors_cache_time = 0.0
 
 
 def _socket_path():
@@ -44,8 +48,16 @@ def request(command: str, timeout: float = 1.0):
         return None
 
 
-def get_monitors():
-    """Return Hyprland's monitor list, or None when the IPC is unavailable."""
+def get_monitors(max_age: float = 0.5):
+    """Return Hyprland's monitor list, or None when the IPC is unavailable.
+
+    Results are cached briefly because the popup asks for the layout on every
+    timer tick (100 Hz); querying the compositor that often is wasteful.
+    """
+    global _monitors_cache, _monitors_cache_time
+    now = time.monotonic()
+    if _monitors_cache is not None and now - _monitors_cache_time < max_age:
+        return _monitors_cache
     reply = request('j/monitors')
     if not reply:
         return None
@@ -54,7 +66,11 @@ def get_monitors():
     except (TypeError, ValueError):
         logger.debug("Could not parse Hyprland monitor reply: %r", reply[:200])
         return None
-    return monitors if isinstance(monitors, list) else None
+    if not isinstance(monitors, list):
+        return None
+    _monitors_cache = monitors
+    _monitors_cache_time = now
+    return monitors
 
 
 def get_cursor_pos():
